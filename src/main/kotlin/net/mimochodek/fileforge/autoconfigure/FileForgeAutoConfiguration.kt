@@ -22,7 +22,7 @@ import org.springframework.context.annotation.Bean
  * backend only has to publish a `StorageBackend` bean to get the whole pipeline.
  * Each bean backs off when the consumer declares their own.
  */
-@AutoConfiguration(after = [S3StorageAutoConfiguration::class])
+@AutoConfiguration(after = [S3StorageAutoConfiguration::class, FilesystemStorageAutoConfiguration::class])
 @EnableConfigurationProperties(FileForgeProperties::class)
 public class FileForgeAutoConfiguration {
 

@@ -1,19 +1,26 @@
 package net.mimochodek.fileforge
 
 import net.mimochodek.fileforge.autoconfigure.FileForgeAutoConfiguration
+import net.mimochodek.fileforge.autoconfigure.FilesystemStorageAutoConfiguration
+import net.mimochodek.fileforge.autoconfigure.S3StorageAutoConfiguration
 import net.mimochodek.fileforge.exception.FileSizeExceededException
+import net.mimochodek.fileforge.exception.PresignNotSupportedException
 import net.mimochodek.fileforge.exception.UnsupportedFileTypeException
 import net.mimochodek.fileforge.spi.StorageBackend
 import net.mimochodek.fileforge.testsupport.Fixtures
 import net.mimochodek.fileforge.testsupport.InMemoryStorageBackend
 import net.mimochodek.fileforge.web.store
+import org.junit.jupiter.api.Nested
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import org.junit.jupiter.api.io.TempDir
 import org.springframework.boot.autoconfigure.AutoConfigurations
 import org.springframework.boot.test.context.runner.ApplicationContextRunner
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
 import org.springframework.mock.web.MockMultipartFile
+import java.nio.file.Files
+import java.nio.file.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -172,6 +179,98 @@ class ReadmeSetupTest {
         }
     }
 
+    /**
+     * The README's "Filesystem backend" recipe, property for property - with a
+     * temporary directory standing in for the mounted volume.
+     */
+    @Nested
+    inner class FilesystemRecipe {
+
+        @TempDir
+        lateinit var root: Path
+
+        private val runner by lazy {
+            ApplicationContextRunner()
+                .withConfiguration(
+                    AutoConfigurations.of(
+                        S3StorageAutoConfiguration::class.java,
+                        FilesystemStorageAutoConfiguration::class.java,
+                        FileForgeAutoConfiguration::class.java,
+                    ),
+                )
+                .withPropertyValues(
+                    "fileforge.provider=filesystem",
+                    "fileforge.filesystem.root=$root",
+                    "fileforge.validation.max-file-size=20MB",
+                    "fileforge.validation.allowed-mime-types=" + listOf(
+                        "application/pdf",
+                        "image/jpeg",
+                        "image/png",
+                        DOC,
+                        DOCX,
+                    ).joinToString(","),
+                    "fileforge.profiles.documents.folder=documents",
+                )
+        }
+
+        @Test
+        fun `should start with only the documented properties`() {
+            runner.run { context ->
+                context.startupFailure?.let { throw it }
+
+                assertEquals("filesystem", context.getBean(StorageBackend::class.java).providerName)
+            }
+        }
+
+        @Test
+        fun `should store every listed type as a plain file under the profile folder`() {
+            runner.run { context ->
+                val storage = context.getBean(FileStorage::class.java)
+
+                listOf(
+                    Triple("statute.pdf", "application/pdf", Fixtures.PDF),
+                    Triple("photo.jpg", "image/jpeg", Fixtures.JPEG),
+                    Triple("plan.png", "image/png", Fixtures.PNG),
+                    Triple("minutes.doc", DOC, Fixtures.OLE2),
+                    Triple("minutes.docx", DOCX, Fixtures.ZIP),
+                ).forEach { (name, type, bytes) ->
+                    val stored = storage.store(MockMultipartFile("file", name, type, bytes), profile = "documents")
+
+                    assertTrue(stored.key.startsWith("documents/"), stored.key)
+                    assertTrue(Files.isRegularFile(root.resolve(stored.key)), "${stored.key} is on disk")
+                }
+            }
+        }
+
+        @Test
+        fun `should keep what the README says is on disk`() {
+            runner.run { context ->
+                val storage = context.getBean(FileStorage::class.java)
+
+                val stored = storage.store(
+                    MockMultipartFile("file", "statute.pdf", "application/pdf", Fixtures.PDF),
+                    profile = "documents",
+                )
+
+                assertTrue(Files.isRegularFile(root.resolve(".fileforge/meta/${stored.key}.properties")))
+                assertTrue(Files.isDirectory(root.resolve(".fileforge/tmp")))
+            }
+        }
+
+        @Test
+        fun `should refuse download URLs, as the README says`() {
+            runner.run { context ->
+                val storage = context.getBean(FileStorage::class.java)
+                val stored = storage.store(
+                    MockMultipartFile("file", "statute.pdf", "application/pdf", Fixtures.PDF),
+                    profile = "documents",
+                )
+
+                assertThrows<PresignNotSupportedException> { storage.downloadUrl(stored.key) }
+            }
+        }
+    }
+
     @Configuration(proxyBeanMethods = false)
     class Backend {
         @Bean
@@ -181,5 +280,6 @@ class ReadmeSetupTest {
     private companion object {
         const val DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         const val XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        const val DOC = "application/msword"
     }
 }

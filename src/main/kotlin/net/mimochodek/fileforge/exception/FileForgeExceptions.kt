@@ -79,16 +79,37 @@ public class ContentMismatchException(
 )
 
 /**
- * The storage backend could not be reached at all - connection refused, DNS
- * failure, socket timeout.
+ * The storage backend could not be reached or could not do its job at all -
+ * connection refused, DNS failure, socket timeout for S3; an I/O error, a full
+ * disk or a denied permission for the filesystem backend.
  *
- * Distinguished from [FileStorageException] because it is retryable and maps to
- * a different HTTP status than a genuine storage error.
+ * Distinguished from [FileStorageException] because it is about the storage
+ * rather than the request, is often retryable, and maps to a different HTTP
+ * status than a genuine storage error. The message never contains internal
+ * host names or paths; those are in the [cause] only.
  */
 public class StorageUnavailableException(
     message: String,
     cause: Throwable? = null,
 ) : FileStorageException(message, cause)
+
+/**
+ * The active backend cannot hand out a download URL - the filesystem backend,
+ * whose files have no address outside the application.
+ *
+ * Not a transient failure: the same call will always fail on this backend.
+ * Stream the file through the application instead, with
+ * [net.mimochodek.fileforge.FileStorage.read].
+ *
+ * @property provider the [net.mimochodek.fileforge.spi.StorageBackend.providerName]
+ *   that refused.
+ */
+public class PresignNotSupportedException(
+    public val provider: String,
+) : FileStorageException(
+    "The '$provider' storage provider cannot create download URLs; " +
+        "stream the file through the application with FileStorage.read instead",
+)
 
 /**
  * A `store` call named a profile that is not configured.

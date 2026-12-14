@@ -39,6 +39,11 @@
       "name": "fileforge.s3",
       "type": "net.mimochodek.fileforge.autoconfigure.S3Properties",
       "sourceType": "net.mimochodek.fileforge.autoconfigure.S3Properties"
+    },
+    {
+      "name": "fileforge.filesystem",
+      "type": "net.mimochodek.fileforge.autoconfigure.FilesystemProperties",
+      "sourceType": "net.mimochodek.fileforge.autoconfigure.FilesystemProperties"
     }
   ],
   "properties": [
@@ -46,7 +51,7 @@
       "name": "fileforge.provider",
       "type": "java.lang.String",
       "sourceType": "net.mimochodek.fileforge.autoconfigure.FileForgeProperties",
-      "description": "Storage backend to activate. 's3' is the only implementation shipped today; any other value leaves FileForge inactive while keeping the dependency.",
+      "description": "Storage backend to activate: 's3' (default) or 'filesystem'. Any other value leaves FileForge inactive while keeping the dependency.",
       "defaultValue": "s3"
     },
     {
@@ -148,6 +153,47 @@
       "defaultValue": true
     },
     {
+      "name": "fileforge.filesystem.root",
+      "type": "java.nio.file.Path",
+      "sourceType": "net.mimochodek.fileforge.autoconfigure.FilesystemProperties",
+      "description": "Directory objects are stored under, typically a mounted volume. Required when fileforge.provider is 'filesystem'."
+    },
+    {
+      "name": "fileforge.filesystem.create-root",
+      "type": "java.lang.Boolean",
+      "sourceType": "net.mimochodek.fileforge.autoconfigure.FilesystemProperties",
+      "description": "Create the root directory at startup when it is missing. Off by default, so a mistyped or unmounted path fails the startup.",
+      "defaultValue": false
+    },
+    {
+      "name": "fileforge.filesystem.fsync",
+      "type": "java.lang.Boolean",
+      "sourceType": "net.mimochodek.fileforge.autoconfigure.FilesystemProperties",
+      "description": "Force every write to disk before reporting it stored.",
+      "defaultValue": true
+    },
+    {
+      "name": "fileforge.filesystem.directory-permissions",
+      "type": "java.lang.String",
+      "sourceType": "net.mimochodek.fileforge.autoconfigure.FilesystemProperties",
+      "description": "POSIX permissions of directories the storage creates, as in 'ls -l'. Ignored on filesystems without POSIX permissions.",
+      "defaultValue": "rwxr-x---"
+    },
+    {
+      "name": "fileforge.filesystem.file-permissions",
+      "type": "java.lang.String",
+      "sourceType": "net.mimochodek.fileforge.autoconfigure.FilesystemProperties",
+      "description": "POSIX permissions of files the storage creates, as in 'ls -l'. Ignored on filesystems without POSIX permissions.",
+      "defaultValue": "rw-r-----"
+    },
+    {
+      "name": "fileforge.filesystem.temp-max-age",
+      "type": "java.time.Duration",
+      "sourceType": "net.mimochodek.fileforge.autoconfigure.FilesystemProperties",
+      "description": "Unfinished writes older than this are removed at startup.",
+      "defaultValue": "1h"
+    },
+    {
       "name": "fileforge.profiles",
       "type": "java.util.Map<java.lang.String,net.mimochodek.fileforge.autoconfigure.ProfileProperties>",
       "sourceType": "net.mimochodek.fileforge.autoconfigure.FileForgeProperties",
@@ -161,6 +207,10 @@
         {
           "value": "s3",
           "description": "Any S3-compatible backend: AWS S3, versitygw, MinIO, Cloudflare R2, LocalStack."
+        },
+        {
+          "value": "filesystem",
+          "description": "A local directory, e.g. a mounted volume. Single node only; no download URLs."
         }
       ]
     },

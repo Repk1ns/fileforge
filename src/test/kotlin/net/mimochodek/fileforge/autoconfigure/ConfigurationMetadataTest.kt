@@ -82,11 +82,13 @@ class ConfigurationMetadataTest {
     private fun expectedProperties(): Set<String> = buildSet {
         addAll(walk(FileForgeProperties::class, "fileforge"))
         addAll(walk(S3Properties::class, "fileforge.s3"))
+        addAll(walk(FilesystemProperties::class, "fileforge.filesystem"))
     }
 
     private fun expectedGroups(): Set<String> = buildSet {
         add("fileforge")
         add("fileforge.s3")
+        add("fileforge.filesystem")
         addAll(walkGroups(FileForgeProperties::class, "fileforge"))
     }
 

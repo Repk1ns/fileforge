@@ -1,6 +1,7 @@
 package net.mimochodek.fileforge.testsupport
 
 import net.mimochodek.fileforge.exception.FileNotFoundStorageException
+import net.mimochodek.fileforge.internal.filesystem.KeyListing
 import net.mimochodek.fileforge.model.FileContent
 import net.mimochodek.fileforge.model.FileMetadata
 import net.mimochodek.fileforge.model.FilePage
@@ -85,19 +86,30 @@ class InMemoryStorageBackend : StorageBackend {
         keys.forEach { objects.remove(it) }
     }
 
+    /**
+     * S3 semantics, the same ones the contract suite holds every backend to:
+     * UTF-8 byte order, keys and rolled-up prefixes together counting towards
+     * [limit], and the page token being the last item returned - which is what
+     * makes paging work with a delimiter too.
+     */
     override fun list(prefix: String, limit: Int, pageToken: String?, delimiter: String?): FilePage {
-        val matching = objects.keys.filter { it.startsWith(prefix) }.sorted()
-        if (delimiter == null) {
-            val from = pageToken?.let { token -> matching.indexOfFirst { it == token } } ?: 0
-            val page = matching.drop(from).take(limit)
-            return FilePage(page, matching.drop(from + limit).firstOrNull())
-        }
-        // Keys containing the delimiter past the prefix roll up into a common prefix.
-        val (nested, flat) = matching.partition { it.removePrefix(prefix).contains(delimiter) }
-        val prefixes = nested
-            .map { prefix + it.removePrefix(prefix).substringBefore(delimiter) + delimiter }
+        require(limit > 0) { "limit must be positive but was $limit" }
+        // Each key becomes the item it is listed as: itself, or the prefix it rolls into.
+        val items = objects.keys
+            .filter { it.startsWith(prefix) }
+            .sortedWith { a, b -> KeyListing.compareKeys(a, b) }
+            .map { key ->
+                val at = if (delimiter == null) -1 else key.indexOf(delimiter, startIndex = prefix.length)
+                if (at < 0) key to false else key.substring(0, at + delimiter!!.length) to true
+            }
             .distinct()
-        return FilePage(flat.take(limit), null, prefixes)
+            .filter { (value, _) -> pageToken == null || KeyListing.compareKeys(value, pageToken) > 0 }
+        val page = items.take(limit)
+        return FilePage(
+            keys = page.filterNot { it.second }.map { it.first },
+            nextPageToken = if (items.size > limit) page.last().first else null,
+            commonPrefixes = page.filter { it.second }.map { it.first },
+        )
     }
 
     override fun presignGet(key: String, ttl: Duration, downloadAs: String?): URI =

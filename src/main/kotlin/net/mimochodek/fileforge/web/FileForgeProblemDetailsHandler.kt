@@ -4,6 +4,7 @@ import net.mimochodek.fileforge.exception.ContentMismatchException
 import net.mimochodek.fileforge.exception.FileNotFoundStorageException
 import net.mimochodek.fileforge.exception.FileSizeExceededException
 import net.mimochodek.fileforge.exception.FileStorageException
+import net.mimochodek.fileforge.exception.PresignNotSupportedException
 import net.mimochodek.fileforge.exception.StorageUnavailableException
 import net.mimochodek.fileforge.exception.UnsupportedFileTypeException
 import org.slf4j.LoggerFactory
@@ -72,6 +73,15 @@ public class FileForgeProblemDetailsHandler {
             "File storage is temporarily unavailable",
         )
     }
+
+    /**
+     * The backend has no download URLs (the filesystem backend). A programming
+     * error in the consumer rather than anything the client did, but a
+     * permanent one, so 501 rather than 500.
+     */
+    @ExceptionHandler(PresignNotSupportedException::class)
+    public fun handle(e: PresignNotSupportedException): ProblemDetail =
+        problem(HttpStatus.NOT_IMPLEMENTED, e).apply { setProperty("provider", e.provider) }
 
     /** Anything the library did not classify more precisely. */
     @ExceptionHandler(FileStorageException::class)

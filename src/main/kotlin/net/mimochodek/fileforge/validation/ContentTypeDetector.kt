@@ -61,6 +61,16 @@ public object ContentTypeDetector {
         ),
     )
 
+    /**
+     * The content type the extension of [fileName] stands for, or [FALLBACK].
+     *
+     * Not a detection - nothing is read. Used by backends that must report a
+     * content type for an object nobody described, such as a file copied into
+     * the filesystem backend's root by hand.
+     */
+    internal fun forExtension(fileName: String): String =
+        FileNames.extensionOf(fileName)?.let { BY_EXTENSION[it] } ?: FALLBACK
+
     /** Normalizes a content type: drops parameters, trims and lowercases. */
     public fun normalize(contentType: String): String = contentType.substringBefore(';').trim().lowercase()
 

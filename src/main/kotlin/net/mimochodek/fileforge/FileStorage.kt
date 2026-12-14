@@ -3,6 +3,7 @@ package net.mimochodek.fileforge
 import net.mimochodek.fileforge.exception.ContentMismatchException
 import net.mimochodek.fileforge.exception.FileNotFoundStorageException
 import net.mimochodek.fileforge.exception.FileSizeExceededException
+import net.mimochodek.fileforge.exception.PresignNotSupportedException
 import net.mimochodek.fileforge.exception.UnknownStorageProfileException
 import net.mimochodek.fileforge.exception.UnsupportedFileTypeException
 import net.mimochodek.fileforge.model.FileContent
@@ -113,6 +114,12 @@ public interface FileStorage {
     /**
      * A temporary URL for reading [key].
      *
+     * Only for backends whose objects have an address of their own (S3). The
+     * filesystem backend has none and throws [PresignNotSupportedException];
+     * there, stream the file through the application with [read] instead.
+     *
+     * @throws PresignNotSupportedException when the active backend cannot hand
+     *   out URLs - always, with `fileforge.provider: filesystem`.
      * @param downloadAs when set, the browser saves the file under this name
      *   instead of the opaque generated key - typically
      *   [net.mimochodek.fileforge.model.FileMetadata.fileName].

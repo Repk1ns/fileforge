@@ -9,12 +9,12 @@ import java.nio.file.Path
  * Storage-agnostic configuration, bound to `fileforge`.
  *
  * Naming and validation are deliberately **not** nested under a provider
- * prefix: they are policy that applies to every backend, so a future filesystem
- * backend must not have to read `fileforge.s3.max-file-size-bytes`.
+ * prefix: they are policy that applies to every backend, so the filesystem
+ * backend does not have to read `fileforge.s3.max-file-size-bytes`.
  *
- * @property provider selects the backend implementation. `s3` is the only one
- *   shipped today; any other value leaves the S3 auto-configuration inactive,
- *   which is also how you disable the library while keeping the dependency.
+ * @property provider selects the backend implementation: `s3` (the default) or
+ *   `filesystem`. Any other value leaves both inactive, which is also how you
+ *   disable the library while keeping the dependency.
  */
 @ConfigurationProperties(prefix = "fileforge")
 public class FileForgeProperties(
@@ -30,6 +30,7 @@ public class FileForgeProperties(
 ) {
     public companion object {
         public const val PROVIDER_S3: String = "s3"
+        public const val PROVIDER_FILESYSTEM: String = "filesystem"
     }
 }
 

@@ -4,6 +4,7 @@ import net.mimochodek.fileforge.exception.ContentMismatchException
 import net.mimochodek.fileforge.exception.FileNotFoundStorageException
 import net.mimochodek.fileforge.exception.FileSizeExceededException
 import net.mimochodek.fileforge.exception.FileStorageException
+import net.mimochodek.fileforge.exception.PresignNotSupportedException
 import net.mimochodek.fileforge.exception.StorageUnavailableException
 import net.mimochodek.fileforge.exception.UnsupportedFileTypeException
 import org.junit.jupiter.api.Test
@@ -14,6 +15,15 @@ import kotlin.test.assertTrue
 class FileForgeProblemDetailsHandlerTest {
 
     private val handler = FileForgeProblemDetailsHandler()
+
+    @Test
+    fun `should map a backend without download URLs to 501 and name the provider`() {
+        val problem = handler.handle(PresignNotSupportedException("filesystem"))
+
+        assertEquals(501, problem.status)
+        assertEquals("filesystem", problem.properties?.get("provider"))
+        assertTrue(problem.detail!!.contains("FileStorage.read"))
+    }
 
     @Test
     fun `should map a missing object to 404 and name the key`() {

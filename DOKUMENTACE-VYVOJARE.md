@@ -13,8 +13,12 @@ Dokumentace **pro vývojáře a údržbáře samotné knihovny**, ne pro její k
 - Co dělá konkrétní funkce → [referenční přehled, sekce 21](#21-referenční-přehled-funkcí--polopaticky)
 - Jak archivovat místo mazání → [recept v sekci 18](#archivovat-místo-mazání)
 
-Verze popisovaného stavu: **2.1.0**, kompilováno Kotlinem `2.3.21` (binárka cílí na Kotlin `2.1`, takže ji použije projekt na Kotlinu 2.1 až 2.3), JVM 21, AWS SDK v2,
-Spring Boot `3.5.6`. Jeden Gradle modul, 29 produkčních souborů, 176 testů.
+Verze popisovaného stavu: **3.0.0**, kompilováno Kotlinem `2.3.21` (binárka cílí na Kotlin `2.1`, takže ji použije projekt na Kotlinu 2.1 a novějším), JVM 21, AWS SDK v2,
+Spring Boot `3.5.6`. Jeden Gradle modul, 33 produkčních souborů, 314 testů.
+
+Novinka `3.0.0`: druhý dodávaný backend, **filesystem** (`fileforge.provider: filesystem`),
+viz [sekce 11a](#11a-internalfilesystem--filesystem-backend). Pro stávající S3
+konzumenty se nemění nic.
 
 ---
 
@@ -31,6 +35,7 @@ Spring Boot `3.5.6`. Jeden Gradle modul, 29 produkčních souborů, 176 testů.
 9. [`naming/` — generování klíčů](#9-naming--generování-klíčů)
 10. [`internal/` — neveřejné vnitřnosti](#10-internal--neveřejné-vnitřnosti)
 11. [`internal/s3/` — S3 backend](#11-internals3--s3-backend)
+11a. [`internal/filesystem/` — filesystem backend](#11a-internalfilesystem--filesystem-backend)
 12. [`exception/` — hierarchie chyb](#12-exception--hierarchie-chyb)
 13. [`autoconfigure/` — Spring wiring](#13-autoconfigure--spring-wiring)
 14. [`web/` — volitelná Spring MVC integrace](#14-web--volitelná-spring-mvc-integrace)
@@ -58,7 +63,8 @@ implementuje backend, jsou **dva různé typy**.
                |-- ObjectKeyGenerator    storage-agnostické pojmenování, vyměnitelné
                \-- StorageBackend        úzké SPI: pracuje jen s PŘESNÝMI klíči
                         |
-                        \-- S3StorageBackend   (internal)
+                        |-- S3StorageBackend          (internal, provider "s3")
+                        \-- FilesystemStorageBackend  (internal, provider "filesystem")
 ```
 
 Proč to takhle: v `1.0.0` byl `FileStorageService` zároveň „co injektuji“
@@ -100,6 +106,10 @@ ani jeden nepadl.
 | I8 | **SPI nemá defaultní argumenty** (žádné `DefaultImpls`, které by dědil každý backend). | `spi/StorageBackend.kt` | audit v `ANALYSIS.md` |
 | I9 | **Konfigurační metadata nesmí odplout od properties tříd.** | ruční JSON + reflexní test | `ConfigurationMetadataTest` |
 | I10 | **Selhání startu je čitelné** a jmenuje konkrétní konfigurační klíč. | `init { require(...) }` v properties | `…should fail fast with a readable message…` |
+| I11 | **Pod klíčem nikdy neleží částečný soubor.** Zápis jde do `.fileforge/tmp/`, `fsync`, pak atomický `move`; selhání po cestě uklidí temp soubor. | `FilesystemStorageBackend.put()` | `FilesystemStorageBackendTest.FailedWrites` |
+| I12 | **Žádná cesta mimo root.** Klíč se validuje po segmentech, normalizovaná cesta musí zůstat pod rootem a symlinky se ven z rootu nenásledují. | `FilesystemStorageBackend.validateKey()`, `checkInsideRoot()`, `createDirectories()` | `FilesystemStorageBackendTest.Keys`, `…SymbolicLinks` |
+| I13 | **`.fileforge/` pod rootem je rezervované.** Žádný klíč ho nepojmenuje a žádný výpis ho neukáže. | `validateKey()`, `KeyListing.sortedEntries()` | `…should never list the reserved folder`, tabulka nepovolených klíčů |
+| I14 | **Všechny backendy se chovají stejně.** Pořadí výpisu, prefix jako řetězec, stránkování i s delimiterem, idempotentní mazání. | `StorageBackend` KDoc | `StorageBackendContractTest` proti in-memory, filesystem i S3 |
 
 ---
 
@@ -175,15 +185,16 @@ fileforge/
 │   ├── spi/                               — rozšiřovací body (3 soubory)
 │   ├── validation/                        — politika obsahu (5 souborů)
 │   ├── naming/                            — generování klíčů (1 soubor)
-│   ├── internal/                          — vnitřnosti (2 soubory)
-│   │   └── s3/                            — S3 backend (2 soubory)
+│   ├── internal/                          — vnitřnosti (1 soubor)
+│   │   ├── s3/                            — S3 backend (2 soubory)
+│   │   └── filesystem/                    — filesystem backend (2 soubory)
 │   ├── exception/                         — hierarchie chyb (1 soubor)
-│   ├── autoconfigure/                     — Spring wiring (5 souborů)
+│   ├── autoconfigure/                     — Spring wiring (7 souborů)
 │   └── web/                               — volitelná MVC integrace (2 soubory)
 ├── src/main/resources/META-INF/
-│   ├── spring-configuration-metadata.json 202 ř.
-│   └── spring/…AutoConfiguration.imports    3 ř.
-└── src/test/kotlin/net/mimochodek/fileforge/   — 16 souborů, 173 testů
+│   ├── spring-configuration-metadata.json 250 ř.
+│   └── spring/…AutoConfiguration.imports    4 ř.
+└── src/test/kotlin/net/mimochodek/fileforge/   — 28 souborů, 314 testů
 ```
 
 ### Konvence balíčků
@@ -639,11 +650,96 @@ Kdyby zavíral, druhá část by selhala.
 
 ---
 
+## 11a. `internal/filesystem/` — filesystem backend
+
+Pro konzumenty na jednom stroji bez objektového úložiště (VPS, jednouzlový k3s,
+PersistentVolume). Aktivuje se `fileforge.provider: filesystem`; AWS SDK se
+v tom režimu vůbec nedotkne.
+
+### Rozložení na disku
+
+```
+<root>/
+├── <key>                               obsah, např. documents/2026_1f7a….pdf
+├── .fileforge/tmp/                     rozpracované zápisy (nikdy nejsou objekty)
+└── .fileforge/meta/<key>.properties    sidecar: contentType, checksum, meta.<jméno>
+```
+
+Sidecar je `java.util.Properties` v UTF-8. **Žádná JSON závislost** — knihovna
+záměrně nemá žádnou.
+
+### `FilesystemStorageBackend.kt` (560 ř.)
+
+```kotlin
+internal class FilesystemStorageBackend(
+    root: Path,
+    fsync: Boolean = true,
+    directoryPermissions: Set<PosixFilePermission>? = null,
+    filePermissions: Set<PosixFilePermission>? = null,
+    tempMaxAge: Duration = 1h,
+    clock: Clock = Clock.systemUTC(),
+) : StorageBackend
+```
+
+Konstruktor si root převede na **reálnou cestu** (`toRealPath()`), vytvoří
+`.fileforge/tmp` a `.fileforge/meta` a smaže temp soubory starší než
+`tempMaxAge` — to je celý „úklid po pádu“; scheduler knihovna nemá a mít nebude.
+
+| Metoda | Co je na ní zvláštního |
+|---|---|
+| `put` | stream → temp soubor v `.fileforge/tmp/` (stejný FS jako cíl, takže `move` je atomický), cestou SHA-256 a počítání bajtů; `force(true)`; smazání **starého** sidecaru; `ATOMIC_MOVE + REPLACE_EXISTING`; nový sidecar stejnou cestou (temp + move). Nesedí-li délka s `contentLength`, put selže. Selže-li zápis sidecaru, smaže se i obsah — put buď uloží objekt i s popisem, nebo nenechá pod klíčem nic. Vstupní stream zavírá vždy (I3). |
+| `get` / `head` | zdrojem pravdy je **obsahový soubor**. Chybí-li sidecar (ruční kopie, pád mezi dvěma `move`), content type se odvodí z přípony (`ContentTypeDetector.forExtension`), `checksum = null`, metadata prázdná. Chybí-li obsah, je to `FileNotFoundStorageException`, i když sidecar existuje. `get` bere velikost z **otevřeného** kanálu, ne z atributů — přepis mezi tím nahradí soubor, ne ten, který čteme. |
+| `exists` | regulární soubor (`NOFOLLOW_LINKS`); složka ani symlink nejsou objekt |
+| `delete` / `deleteAll` | smaže obsah i sidecar a **prořeže prázdné složky** až pod root (resp. pod `meta/`), aby výpis s delimiterem nehlásil prázdné „složky“ — S3 je nemá |
+| `list` | deleguje na `KeyListing` |
+| `presignGet` | vždy `PresignNotSupportedException` — lokální soubor nemá URL |
+
+**Klíč → cesta (I4 jako obrana do hloubky, I12, I13).** `validateKey()` odmítne
+prázdný klíč, absolutní klíč, `\`, NUL, prázdný segment (`a//b`, `a/`), segmenty
+`.` a `..` a první segment `.fileforge`. Pak `resolve().normalize()` musí zůstat
+pod rootem. U čtení se navíc reálná cesta rodiče porovná s reálným rootem;
+`createDirectories()` je ručně psané právě proto, aby symlink po cestě
+**odmítlo**, místo aby ho následovalo, a aby oprávnění nastavilo explicitně
+(umask by je jinak ořízl).
+
+**Chyby.** Vše jde přes `storage(action, key) { … }`: `IOException` →
+`StorageUnavailableException`, nevalidní klíč a kolize → `FileStorageException`,
+chybějící objekt → `FileNotFoundStorageException`. **Zpráva jmenuje klíč, nikdy
+cestu** — absolutní root je interní detail; cesta je jen v `cause`. Selhání
+*vstupního* streamu (klient zmizel) je `FileStorageException`, ne
+„úložiště nedostupné“.
+
+**Souběh.** `delete` může prořezat složku, do které jiný `put` právě míří.
+`moveIntoPlace()` proto při `NoSuchFileException` znovu vytvoří složky
+a zkusí to až třikrát.
+
+### `KeyListing.kt` (192 ř.)
+
+S3 sémantika výpisu nad stromem složek, líně (I7):
+
+- **Pořadí** podle UTF-8 bajtů celého klíče. Naivní seřazený průchod je špatně:
+  `a-b` < `a/b` jako klíč, ale průchod navštíví složku `a` dřív. Položky každé
+  složky se proto řadí podle `name` u souborů a `name + "/"` u složek.
+  `compareKeys()` porovnává **code pointy** (= pořadí UTF-8 bajtů); prosté
+  `String.compareTo` porovnává UTF-16 jednotky a znaky mimo BMP řadí špatně.
+- **Prefix je řetězcový**, ne složka (`documents/2026_1`). Složky, které nemohou
+  obsahovat ani vést ke shodě, se neotevřou.
+- **Delimiter**: klíče se sbalí do `commonPrefixes`, každý jednou; klíče
+  a prefixy dohromady se počítají do `limit`. Složka, jejíž klíče se všechny
+  sbalí do stejného prefixu, se neprochází — stačí ověřit, že obsahuje aspoň
+  jeden soubor (S3 nemá prázdné složky).
+- **Page token** je poslední vrácená položka (klíč nebo prefix); další stránka
+  pokračuje striktně za ním, takže sbalený prefix se nezopakuje. Složky celé
+  před tokenem se přeskočí bez otevření.
+- Symlinky a cokoli, co není soubor nebo složka, se přeskočí; `.fileforge/` v rootu taky.
+
+---
+
 ## 12. `exception/` — hierarchie chyb
 
-### `FileForgeExceptions.kt` (111 ř.)
+### `FileForgeExceptions.kt` (127 ř.)
 
-Základ `FileStorageException(message, cause)` a 7 podtypů.
+Základ `FileStorageException(message, cause)` a 8 podtypů.
 
 Design pravidlo: **podtypy vystavují fakta jako properties**, ne v textu
 zprávy. V `1.0.0` bylo `actualSize`/`maxSize` zahrabané ve stringu, takže si
@@ -655,7 +751,8 @@ volající nemohl postavit rozumnou chybovou odpověď bez parsování textu.
 | `FileSizeExceededException` | `actualSize: Long?`, `maxSize: Long` |
 | `UnsupportedFileTypeException` | `contentType`, `allowedTypes: Set<String>` |
 | `ContentMismatchException` | `declaredContentType`, `detectedContentType?` |
-| `StorageUnavailableException` | — (signalizuje retryovatelnost) |
+| `StorageUnavailableException` | — (S3 nedosažitelné, I/O chyba disku, plný disk; zpráva bez hostů a cest) |
+| `PresignNotSupportedException` | `provider` — backend neumí URL (filesystem); trvalé, ne přechodné |
 | `UnknownStorageProfileException` | `profile`, `knownProfiles` |
 
 `actualSize` je **nullable** úmyslně: když se upload přeruší v okamžiku
@@ -669,12 +766,13 @@ Zpráva se podle toho mění.
 Jediný balíček se závislostí na Spring Boot autoconfigure (a ta je
 `compileOnly`).
 
-### Tři auto-konfigurace a jejich pořadí
+### Čtyři auto-konfigurace a jejich pořadí
 
-`META-INF/spring/…AutoConfiguration.imports` má **tři** položky v tomto pořadí:
+`META-INF/spring/…AutoConfiguration.imports` má **čtyři** položky v tomto pořadí:
 
 ```
 net.mimochodek.fileforge.autoconfigure.S3StorageAutoConfiguration
+net.mimochodek.fileforge.autoconfigure.FilesystemStorageAutoConfiguration
 net.mimochodek.fileforge.autoconfigure.FileForgeAutoConfiguration
 net.mimochodek.fileforge.autoconfigure.FileForgeWebAutoConfiguration
 ```
@@ -710,10 +808,45 @@ Detail, na který se dá naletět podruhé: path-style access se nastavuje
 zkonstruovat — bean `s3Client` tak nešel vytvořit **nikdy** a od `1.0.0` si to
 nikdo nevšiml, protože neexistoval autoconfig test.
 
+### `FilesystemStorageAutoConfiguration.kt` (49 ř.)
+
+Postavená **stejně** jako S3 varianta, se stejnými API (existují v Boot 3.5
+i 4.x):
+
+```kotlin
+@AutoConfiguration
+@ConditionalOnProperty(prefix = "fileforge", name = ["provider"], havingValue = "filesystem")
+public class FilesystemStorageAutoConfiguration {
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnMissingBean(StorageBackend::class)
+    @EnableConfigurationProperties(FilesystemProperties::class)
+    public class FilesystemBackendConfiguration { … }
+}
+```
+
+Žádný `@ConditionalOnClass` — nepotřebuje nic mimo JDK. **Nesahá na žádný typ
+AWS SDK**; test `…should start without the AWS SDK on the classpath` to ověřuje
+s odfiltrovaným `software.amazon.awssdk`. S `provider: filesystem` zůstává
+S3 auto-konfigurace neaktivní a `fileforge.s3.*` se vůbec neváže.
+
+### `FilesystemProperties.kt` (98 ř.)
+
+Prefix `fileforge.filesystem`: `root: Path?` (povinný), `createRoot = false`,
+`fsync = true`, `directoryPermissions = "rwxr-x---"`,
+`filePermissions = "rw-r-----"`, `tempMaxAge = 1h`.
+
+Fail-fast (I10) ve dvou vrstvách: `init` hlídá chybějící root, nevalidní
+řetězec oprávnění a nekladný `temp-max-age`; `prepareRoot()` (volá ho až bean
+backendu, protože má vedlejší efekt) hlídá neexistující root bez `create-root`,
+root, který není složka, a root bez práva zápisu. Každá zpráva jmenuje property.
+`create-root` je defaultně **vypnuté** — překlep nebo nepřimountovaný volume musí
+shodit start, ne tiše plnit filesystém kontejneru.
+
 ### `FileForgeAutoConfiguration.kt` (87 ř.)
 
 ```kotlin
-@AutoConfiguration(after = [S3StorageAutoConfiguration::class])
+@AutoConfiguration(after = [S3StorageAutoConfiguration::class, FilesystemStorageAutoConfiguration::class])
 @EnableConfigurationProperties(FileForgeProperties::class)
 ```
 
@@ -748,8 +881,8 @@ FileForgeProperties         provider, naming, validation, buffering, web, profil
 ```
 
 Validace a pojmenování **nejsou** pod prefixem providera. Je to
-storage-agnostická politika — budoucí filesystem backend nesmí číst
-`fileforge.s3.max-file-size-bytes`.
+storage-agnostická politika — filesystem backend díky tomu nečte nic
+z `fileforge.s3.*`. `provider` má konstanty `PROVIDER_S3` a `PROVIDER_FILESYSTEM`.
 
 `ProfileValidationProperties` má **všechna pole nullable** a to je podstatné.
 Nevnořená, nenullable `ValidationProperties` by způsobila past: nastavit
@@ -833,6 +966,7 @@ připojují jako problem extensions (`maxSize`, `allowedTypes`, `key`, …).
 | `ContentMismatchException` | 415 |
 | `InvalidFileNameException` | 400 |
 | `StorageUnavailableException` | 503 |
+| `PresignNotSupportedException` | 501 (s `provider`) |
 | `FileStorageException` (ostatní) | 500 |
 
 Poslední dvě větve **logují příčinu a reportují genericky** — jejich zprávy
@@ -843,16 +977,16 @@ Test `…without leaking internals` to hlídá.
 
 ## 15. `resources/` — kontrakt starteru
 
-### `spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` (3 ř.)
+### `spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports` (4 ř.)
 
 Seznam auto-konfigurací. **Nejkřehčí soubor v repozitáři** — přejmenování
 třídy bez úpravy tohoto souboru knihovnu tiše vypne u všech konzumentů.
 Proto `…should register every auto-configuration in the imports file` čte tento
 resource z classpath a porovnává s `::class.java.name`.
 
-### `spring-configuration-metadata.json` (202 ř.)
+### `spring-configuration-metadata.json` (250 ř.)
 
-Metadata pro IDE completion: 7 groups, 18 properties, 2 hints.
+Metadata pro IDE completion: 8 groups, 22 properties, 2 hints.
 
 **Udržuje se ručně** — a to je rozhodnutí podložené důkazy, ne lenost:
 
@@ -874,24 +1008,29 @@ Místo toho ruční JSON + `ConfigurationMetadataTest`, který očekávané klí
 
 ## 16. Testy — co která třída chrání
 
-176 testů, 0 skipped. Integrační testy vyžadují Docker.
+314 testů, 0 skipped. Integrační testy vyžadují Docker.
 
 | Soubor | Ř. | Co chrání |
 |---|---|---|
 | `DefaultFileStorageTest` | 404 | Pipeline. Nested klasy `Storing`, `ValidationIsUnconditional`, `SizeIsMeasuredNotTrusted`, `Reading`, `Managing`, `PresignedUrls` — mapují se přímo na invarianty I1–I4. |
 | `internal/s3/S3StorageBackendTest` | 551 | Tvar requestů, překlad chyb, batching, stránkování, multipart upload i abort, Content-Disposition (včetně neASCII). MockK. |
-| `FileForgeIntegrationTest` | 357 | 16 testů proti **skutečnému** S3 endpointu (versitygw). Round-trip, presigned GET i PUT, delimiter, **reálný multipart s 5 MiB částmi**. |
+| `spi/StorageBackendContractTest` | 339 | **Kontrakt SPI**, abstraktní: round-trip, přepis, metadata, not-found, idempotentní mazání, `deleteAll`, žádné prázdné složky, pořadí výpisu (`a-b` < `a/b`), prefix jako řetězec, stránkování, delimiter + stránkování, uvolnění streamu. Spouští ho tři podtřídy: `InMemoryStorageBackendContractTest`, `FilesystemStorageBackendContractTest` (`@TempDir`) a `S3StorageBackendContractTest` (versitygw). Nový backend = nová podtřída o 5 řádcích. |
+| `internal/filesystem/FilesystemStorageBackendTest` | 604 | Co musí umět jen filesystem: rozložení a SHA-256, tabulka nepovolených klíčů přes **všechny** operace (zpráva jmenuje klíč, neprozradí root), symlinky ven z rootu, `.fileforge/` mimo výpis, selhávající stream nenechá nic, chybějící/poškozený sidecar, úklid temp při startu, POSIX oprávnění, 50 MB generovaný stream, UTF-8 vs UTF-16 pořadí. |
+| `autoconfigure/FilesystemStorageAutoConfigurationTest` | 218 | Aktivace přes `provider`, binding a defaulty, fail-fast zprávy, žádné S3 beany ani properties, start **bez AWS SDK na classpath**, back-off. |
+| `FilesystemPipelineTest` | 146 | Konzument jen s YAML ze zadání: PDF/JPEG/PNG/DOC/DOCX přes `MultipartFile` a profil, čtení, výpis, mazání, podvržený soubor odmítnut a **nic nezapsáno**, `downloadUrl` → 501 typ. |
+| `FileForgeIntegrationTest` | 156 | Pipeline proti **skutečnému** S3 endpointu (versitygw) a to, co umí jen S3: presigned GET s `Content-Disposition`, **reálný multipart s 5 MiB částmi**. Chování SPI je v contract suite. |
+| `testsupport/VersityGateway` | 89 | Jeden sdílený versitygw kontejner pro všechny S3 testy, startuje líně při prvním použití. |
 | `autoconfigure/FileForgeAutoConfigurationTest` | 276 | Kontrakt starteru: aktivace, binding, defaulty, fail-fast, back-off, imports soubor. **Nejcennější test v repozitáři** — jeho absence v `1.0.0` skryla nekonstruovatelný bean. |
 | `autoconfigure/ConfigurationMetadataTest` | 259 | Drift metadat (I9). Obsahuje vlastní mini JSON parser, aby knihovna nemusela mít JSON závislost ani v testech. |
 | `StorageProfileTest` | 206 | Profily na úrovni pipeline: folder, přepis validátoru, limit při čtení, neznámý profil. |
 | `autoconfigure/ProfilePropertiesTest` | 150 | Profily end-to-end: z konfigurace až po vynucení, včetně dědění nenastavených polí. |
 | `validation/DefaultFileValidatorTest` | 150 | Limit, whitelist, magic bytes — včetně regresního testu „WAV nesmí projít jako webp“. |
-| `testsupport/InMemoryStorageBackend` | 124 | **Není to mock, je to druhý úplný backend.** Existuje, aby držel SPI u slibu: kdyby kdy potřeboval vlastní validaci nebo pojmenování, je šev na špatném místě. |
-| `ReadmeSetupTest` | 187 | **Drží README u pravdy.** Nabootuje přesně tu konfiguraci, kterou README nabízí jako hotový recept, a uloží přesně tu směsici souborů, kterou slibuje zvládnout. Copy-paste blok, který nikdo nespouští, se od kódu odchýlí v tichu. |
+| `testsupport/InMemoryStorageBackend` | 126 | **Není to mock, je to úplný backend** a prochází stejnou contract suite (od 3.0.0 včetně stránkování s delimiterem). Existuje, aby držel SPI u slibu: kdyby kdy potřeboval vlastní validaci nebo pojmenování, je šev na špatném místě. |
+| `ReadmeSetupTest` | 285 | **Drží README u pravdy** — S3 recept i filesystem recept (nested `FilesystemRecipe`). Nabootuje přesně tu konfiguraci, kterou README nabízí jako hotový recept, a uloží přesně tu směsici souborů, kterou slibuje zvládnout. Copy-paste blok, který nikdo nespouští, se od kódu odchýlí v tichu. |
 | `OfficeUploadTest` | 91 | Celá cesta pro PDF, fotky a Office soubory přes `MultipartFile`, s deklarovaným content typem i bez něj. |
 | `web/MultipartFileExtensionsTest` | 95 | Že extension je bezpečná konstrukcí (deklarovaný typ se ověřuje, `size` se neuvěří). |
 | `autoconfigure/WithoutSpringWebTest` | 84 | Pustí celou knihovnu s **úplně skrytým artefaktem `spring-web`**. Drží u pravdy tvrzení, že MVC integrace nic nestojí — jeden neopatrný import v autokonfiguraci a každý ne-webový konzument dostane `NoClassDefFoundError` při startu. Součástí je guard, který ověřuje, že filtr opravdu filtruje. |
-| `web/FileForgeProblemDetailsHandlerTest` | 92 | Mapování statusů, problem extensions, neunikání interních detailů. |
+| `web/FileForgeProblemDetailsHandlerTest` | 101 | Mapování statusů, problem extensions, neunikání interních detailů. |
 | `naming/DefaultObjectKeyGeneratorTest` | 88 | Tři strategie, unikátnost, a že se datum bere z **konfigurované** zóny. |
 | `autoconfigure/FileForgeWebAutoConfigurationTest` | 62 | Že je advice defaultně vypnutý a neaktivuje se mimo web. |
 | `validation/FileNamesTest` | 55 | Path traversal, Windows cesty, degenerovaná jména. |
@@ -904,6 +1043,21 @@ Místo toho ruční JSON + `ConfigurationMetadataTest`, který očekávané klí
 docker-java si defaultně vyjednává v1.32, což Docker Engine 29+ odmítá
 (minimum v1.40) — Testcontainers pak reportuje „no Docker“ a **celá integrační
 sada se tiše přeskočí**. Přebít lze `-PdockerApiVersion=1.47`.
+
+**Gradle v Dockeru na Windows.** Při `core.autocrlf=true` má `gradlew`
+v pracovní kopii CRLF a Linux ho v kontejneru nespustí (`/bin/sh^M`). Wrapper
+jde spustit přímo, bez úpravy souboru:
+
+```bash
+MSYS_NO_PATHCONV=1 docker run --rm -v "$(pwd -W):/w" -w /w \
+  -v fileforge-gradle-home:/root/.gradle -v /var/run/docker.sock:/var/run/docker.sock \
+  -e TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal eclipse-temurin:21-jdk \
+  java -cp gradle/wrapper/gradle-wrapper.jar org.gradle.wrapper.GradleWrapperMain build
+```
+
+Kontejner běží jako **root**, který obchází oprávnění souborů — testy proto
+nesimulují „root není zapisovatelný“ přes `chmod`; I/O selhání se vyvolává
+jinak (temp složka nahrazená souborem).
 
 **Image je pinnutý** na `versity/versitygw:v1.8.0` a readiness se testuje
 **HTTP sondou**, ne otevřeným portem — otevřený port neznamená, že S3 API už
@@ -981,15 +1135,19 @@ je to neatomická operace, kterou drtivá většina konzumentů nepotřebuje.
 
 ### Přidat nový storage backend
 
-1. Implementujte `StorageBackend` (10 metod). Vzor: `InMemoryStorageBackend`.
-2. Přeložte chyby do `exception/`. Nic vlastního nesmí uniknout.
-3. Perzistujte `BackendPutRequest.fileName` tak, aby ho `FileMetadata.fileName`
-   přečetl nezměněné.
+1. Implementujte `StorageBackend` (8 metod). Vzory: `InMemoryStorageBackend`
+   (nejkratší) a `FilesystemStorageBackend` (úplný, s překladem chyb).
+2. Přeložte chyby do `exception/`. Nic vlastního nesmí uniknout; zprávy bez
+   interních cest a hostů.
+3. Přidejte podtřídu `StorageBackendContractTest` — pět řádků — a nechte ji
+   projít. Tam je celá S3 sémantika výpisu, kterou je snadné rozbít.
 4. Novou auto-konfiguraci aktivujte přes `@ConditionalOnProperty(… havingValue = "<jméno>")`
    a properties svažte ve **vnořené** `@Configuration` s
    `@ConditionalOnMissingBean(StorageBackend::class)`.
-5. Zapište třídu do `AutoConfiguration.imports` **před** `FileForgeAutoConfiguration`.
-6. Rozšiřte `ConfigurationMetadataTest`-krytá metadata o nové properties.
+5. Zapište třídu do `AutoConfiguration.imports` **před** `FileForgeAutoConfiguration`
+   a přidejte ji do `after = [...]` u `FileForgeAutoConfiguration`.
+6. Rozšiřte `ConfigurationMetadataTest`-krytá metadata o nové properties
+   (a `expectedProperties()` / `expectedGroups()` v testu).
 
 Kód konzumenta se nemění ani o znak. To je celý smysl toho švu.
 
@@ -1060,6 +1218,20 @@ tedy **shodí start** s `fileforge.s3.bucket must be configured`. Je to
 zamýšleno (fail-fast), je to dokumentované v README i migračním průvodci,
 a vypíná se nastavením `fileforge.provider` na cokoli jiného.
 
+**Filesystem: klíč nemůže být zároveň složkou.** `a` a `a/b` nemohou existovat
+současně (`a` by musel být soubor i složka). S3 to umí; generované klíče to
+nikdy nedělají, takže to contract suite netestuje a filesystem backend to
+odmítne `FileStorageException`. Píšete-li testy s ručními klíči, vyhněte se tomu.
+
+**Filesystem: pořadí výpisu není pořadí průchodu.** Kdo bude měnit
+`KeyListing`, ať nejdřív pustí contract test `…byte order of the keys…` —
+`sortName` s lomítkem u složek a `compareKeys` přes code pointy jsou tam
+z konkrétních důvodů (sekce 11a).
+
+**Filesystem: zprávy výjimek bez cest.** `IOException` z NIO nese absolutní
+cestu ve zprávě. Proto se vždy balí jako `cause`, nikdy se jeho zpráva
+nekopíruje do naší.
+
 **Profilová validace se dědí pole po poli.** Nepřevádějte
 `ProfileValidationProperties` na nenullable typ — tiše by to resetovalo
 nepřepsaná pole na defaulty knihovny místo na globální konfiguraci.
@@ -1070,6 +1242,10 @@ nepřepsaná pole na defaulty knihovny místo na globální konfiguraci.
   neřekne, zda objekt existoval. Dokumentovaná cena za návratový `Boolean`.
   Kdyby to někdy tlačilo, nabízí se varianta `deleteQuietly()` bez návratové
   hodnoty.
+- **Filesystem: žádné range čtení** (`get(key, range)`) — možné budoucí
+  rozšíření SPI, zatím nepotřebné.
+- **Filesystem: Boot 4.x není v testovacím běhu.** Auto-konfigurace používá jen
+  API společná pro Boot 3.5 a 4.x, ale testy běží proti Boot 3.5.6.
 - **Dokka je stále na V1 pluginu** (build hlásí deprecation warning). Migrace
   na V2 je neurgentní úklid.
 

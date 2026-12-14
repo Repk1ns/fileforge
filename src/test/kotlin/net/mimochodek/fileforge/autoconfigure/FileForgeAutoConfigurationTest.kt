@@ -229,6 +229,7 @@ class FileForgeAutoConfigurationTest {
         assertEquals(
             listOf(
                 S3StorageAutoConfiguration::class.java.name,
+                FilesystemStorageAutoConfiguration::class.java.name,
                 FileForgeAutoConfiguration::class.java.name,
                 FileForgeWebAutoConfiguration::class.java.name,
             ),

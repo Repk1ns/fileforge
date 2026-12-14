@@ -1,8 +1,9 @@
 # FileForge
 
 A Spring Boot library that centralises file storage for an application. Add the
-dependency, configure a bucket, inject `FileStorage`. S3 is the backend that
-ships; others are selectable by configuration without changing consumer code.
+dependency, configure where files go, inject `FileStorage`. Two backends ship —
+**S3** (any S3-compatible store) and **filesystem** (a local directory, e.g. a
+mounted volume) — selected by one property, without changing consumer code.
 
 It is a **plain library JAR** — no `main()`, no `@SpringBootApplication` —
 consumed as a normal Maven dependency.
@@ -21,11 +22,18 @@ Sanitization, size limits, MIME whitelisting, magic-byte verification and key
 generation all happen inside `store()`. There is no path that writes
 unvalidated content and nothing to remember at the call site.
 
-- Built with Kotlin `2.3`, usable from Kotlin `2.1` and newer (including `2.3`); JVM 21, AWS SDK v2, Spring Boot `3.5.x`.
-- Works against AWS S3, Versity Gateway, MinIO, Cloudflare R2 or LocalStack.
+- Built with Kotlin `2.3`, usable from Kotlin `2.1` and newer; JVM 21 bytecode
+  (runs on Java 21 and newer, including 25), AWS SDK v2.
+- Spring Boot: the test suite runs against Boot `3.5.6`. The auto-configuration
+  uses only APIs that exist unchanged in Boot 3.5 and 4.x, and consuming
+  applications run it on Boot 3.5 and 4.1; Boot 4.x itself is not part of this
+  repository's test run.
+- S3 backend: works against AWS S3, Versity Gateway, MinIO, Cloudflare R2 or LocalStack.
+- Filesystem backend: a directory on the application's own disk, for a single
+  node with no object store next to it. See [Choosing a backend](#choosing-a-backend).
 - Adds **no Spring dependency** to your runtime classpath; the AWS SDK is not on
   your compile classpath.
-- 124 kB jar, 37 artifacts / 10.7 MB resolved, almost all of it the AWS SDK.
+- 155 kB jar, 37 artifacts / 10.7 MB resolved, almost all of it the AWS SDK.
 
 ---
 
@@ -45,6 +53,8 @@ unvalidated content and nothing to remember at the call site.
 ## Contents
 
 - [Integration guide](#integration-guide) — start here
+- [Choosing a backend](#choosing-a-backend) — S3 or a local directory
+- [Filesystem backend](#filesystem-backend) — recipe, configuration, backups
 - [What the library does and does not do](#what-the-library-does-and-does-not-do)
 - [API reference](#api-reference)
 - [Configuration reference](#configuration-reference)
@@ -68,7 +78,7 @@ Published to Maven Central. No repository declaration, no credentials.
 ```kotlin
 // build.gradle.kts
 dependencies {
-    implementation("net.mimochodek:fileforge:2.1.0")
+    implementation("net.mimochodek:fileforge:3.0.0")
 }
 ```
 
@@ -77,7 +87,7 @@ dependencies {
 <dependency>
     <groupId>net.mimochodek</groupId>
     <artifactId>fileforge</artifactId>
-    <version>2.1.0</version>
+    <version>3.0.0</version>
 </dependency>
 ```
 
@@ -90,6 +100,11 @@ auto-configuration activates on its own.
 > `mavenLocal()` to your repositories.
 
 ## Step 2 — Configure `application.yaml`
+
+This step configures **S3**. Storing on the application's own disk instead?
+Use the block from [Filesystem backend](#filesystem-backend) in place of the
+`s3:` block below; everything else in this guide stays the same, except that
+there are no download URLs.
 
 Copy this whole block and change `bucket`, `endpoint` and the credentials.
 
@@ -295,16 +310,178 @@ table in [Errors](#errors) yourself.
 
 ## Integration checklist
 
-- [ ] `implementation("net.mimochodek:fileforge:2.1.0")` and nothing else added
-- [ ] `fileforge.s3.bucket` set, and that bucket exists on the storage side
+- [ ] `implementation("net.mimochodek:fileforge:3.0.0")` and nothing else added
+- [ ] S3: `fileforge.s3.bucket` set, and that bucket exists on the storage side —
+      or filesystem: `fileforge.provider: filesystem` and `fileforge.filesystem.root`
+      set, and that directory exists and is writable
 - [ ] `spring.servlet.multipart.max-file-size` ≥ `fileforge.validation.max-file-size`
 - [ ] Every content type you will store is in `allowed-mime-types`
       (the default is images + PDF only — **no Office formats**)
 - [ ] `import net.mimochodek.fileforge.web.store` in every file that uploads
 - [ ] `FileStorage` injected; no `S3Client`, no `@Configuration` for FileForge
+- [ ] Filesystem: downloads streamed through the app (Step 5), never `downloadUrl`
 - [ ] `StoredFile.key` persisted; any human-readable name kept in your own row
 - [ ] Reading via `read(key) { … }` or `readBytes(key)`
 - [ ] `list()` calls wrapped in a pagination loop, if you use it at all
+
+---
+
+# Choosing a backend
+
+One property decides, and nothing in your code changes with it:
+`fileforge.provider: s3` (the default) or `fileforge.provider: filesystem`.
+
+| | S3 | Filesystem |
+| --- | --- | --- |
+| Files live | in a bucket of an S3-compatible store | in a directory on the application's own disk |
+| Application instances | any number | **exactly one** |
+| On Kubernetes | any deployment | one pod, one `ReadWriteOnce` volume |
+| Download URLs | presigned, offloading traffic | none — always streamed through the app |
+| Extra infrastructure | the object store and its credentials | a volume |
+| Backups | of the bucket | of a plain directory |
+| `checksum` | the S3 ETag | SHA-256 of the content, hex |
+
+**Choose S3** when more than one instance serves files, when you want browsers
+to download directly from storage, or when an object store already exists.
+
+**Choose filesystem** when the application runs on one node with no object
+store next to it — a single VPS, a single-node k3s. Running an S3 gateway only
+to write to the same local disk adds a process, credentials and a second thing
+to back up, and buys nothing.
+
+The filesystem backend is **single-node by design**. It is one directory owned
+by one running application: no locking across machines, no sharing a volume
+between replicas. If you will ever scale out, start with S3.
+
+Everything above the backend is identical: size limits, the MIME whitelist,
+magic-byte verification, profiles, generated keys, the `MultipartFile`
+extension and the exceptions. A spoofed file is rejected the same way on both.
+
+---
+
+# Filesystem backend
+
+## Recipe
+
+Follow the [Integration guide](#integration-guide) with this block in place of
+Step 2's `s3:` block:
+
+```yaml
+fileforge:
+  provider: filesystem               # REQUIRED to select this backend
+  filesystem:
+    root: /var/lib/my-app/files      # REQUIRED — must exist and be writable
+
+  validation:
+    max-file-size: 20MB
+    allowed-mime-types:
+      - application/pdf
+      - image/jpeg
+      - image/png
+      - application/msword                                                        # .doc
+      - application/vnd.openxmlformats-officedocument.wordprocessingml.document   # .docx
+
+  profiles:
+    documents:
+      folder: documents
+
+spring:
+  servlet:
+    multipart:
+      max-file-size: 20MB            # must be >= fileforge.validation.max-file-size
+      max-request-size: 25MB
+```
+
+Then:
+
+- **The root must exist when the application starts.** A missing root fails
+  the startup with a message naming the property — that is what catches an
+  unmounted volume before files land in the container's own filesystem. Set
+  `create-root: true` only where creating it is genuinely right, e.g. local
+  development.
+- **No `fileforge.s3.*` property is read** and no AWS client is created.
+- **Serve downloads by streaming** — Step 5 of the guide works unchanged.
+  `downloadUrl` throws `PresignNotSupportedException`.
+- `.fileforge/` directly under the root belongs to the library. Keys cannot
+  start with it and listings never show it.
+
+## On Kubernetes
+
+One pod, one `ReadWriteOnce` volume mounted at the root:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+spec:
+  replicas: 1                        # the filesystem backend is single-node
+  strategy:
+    type: Recreate                   # the old pod releases the volume first
+  template:
+    spec:
+      securityContext:
+        fsGroup: 1000                # the volume becomes writable by the app's group
+      containers:
+        - name: backend
+          volumeMounts:
+            - name: files
+              mountPath: /var/lib/my-app/files
+      volumes:
+        - name: files
+          persistentVolumeClaim:
+            claimName: my-app-files
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: my-app-files
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+```
+
+## What is on disk
+
+```
+/var/lib/my-app/files/
+├── documents/2026_1f7a8b2c-….pdf                    the file, byte for byte
+├── .fileforge/meta/documents/2026_1f7a8b2c-….pdf.properties
+│                                                    content type, checksum, your metadata
+└── .fileforge/tmp/                                  writes in progress
+```
+
+- Every file is written to `.fileforge/tmp/`, forced to disk and then moved
+  into place atomically. A failed or interrupted upload never leaves a partial
+  file under a key. Leftovers of a crash are removed at the next startup once
+  older than `temp-max-age`.
+- New directories get `rwxr-x---` and new files `rw-r-----` (configurable) on
+  filesystems with POSIX permissions.
+- Deleting the last file in a directory removes the directory, so listings never
+  report empty folders.
+- The file is the source of truth. A file without its `.properties` — copied in
+  by hand, or written just before a crash — is still served: its content type
+  comes from the extension, its `checksum` is `null`.
+
+## Backups
+
+The root is a plain directory: back it up with whatever backs up your disk.
+
+- **Include `.fileforge/meta/`.** It holds the content type and the metadata you
+  passed to `store()`. Without it files still read, with the type guessed from
+  the extension and no metadata.
+- **Exclude `.fileforge/tmp/`.** It holds only writes in progress.
+- Restore by copying the directory back and keeping ownership and permissions
+  readable by the application.
+
+## Limits
+
+- **Single node.** See [Choosing a backend](#choosing-a-backend).
+- **No download URLs.** Stream through the application.
+- **No range reads.** `read` returns the whole file as a stream.
+- **A key cannot also be a folder.** `a` and `a/b` cannot both exist, because
+  `a` would have to be a file and a directory at once. Generated keys never do
+  this; storing such a pair throws a `FileStorageException`.
 
 ---
 
@@ -321,8 +498,9 @@ table in [Errors](#errors) yourself.
 | Verifies magic bytes | content must match its declared type |
 | Detects the content type | when you pass none, from magic bytes then extension |
 | Buffers safely | in memory to 1 MB, spilled to a temp file beyond |
-| Handles huge uploads | multipart above S3's 5 GiB single-request limit |
-| Translates failures | no AWS SDK type escapes the abstraction |
+| Handles huge uploads | multipart above S3's 5 GiB single-request limit; streamed to disk on the filesystem |
+| Writes atomically | filesystem: a failed write never leaves a partial file under a key |
+| Translates failures | no AWS SDK type and no `IOException` escapes the abstraction |
 
 ## Does not
 
@@ -330,6 +508,8 @@ table in [Errors](#errors) yourself.
 | --- | --- |
 | Store the uploaded file name | keep it in your own row, if you need it |
 | Create the bucket | create it on the storage side |
+| Create the filesystem root | mount or create it, or set `create-root: true` |
+| Hand out URLs on the filesystem backend | stream through the app |
 | Copy or move objects | to archive, flag the row in your database |
 | Offer presigned uploads | upload through `store()` and keep the validation |
 | Authorize anything | check permissions before you call |
@@ -343,7 +523,8 @@ documents/2026_1f7a8b2c-9d4e-4f31-b0a7-5c6e2f1a3d90.pdf
   folder   year          random UUID                extension
 ```
 
-S3 has no real folders — the slashes are characters in the key. The folder
+S3 has no real folders — the slashes are characters in the key. On the
+filesystem backend they become real directories under the root. The folder
 comes from the profile, or from `FileUpload.folder`.
 
 The uploaded file name never appears. Only the extension carries over, and only
@@ -390,7 +571,7 @@ data class StoredFile(
     val key: String,          // persist this
     val contentType: String,  // declared or detected
     val size: Long,           // bytes actually written
-    val checksum: String?,    // ETag
+    val checksum: String?,    // S3: the ETag; filesystem: SHA-256 hex
     val storedAt: Instant,
 )
 ```
@@ -429,9 +610,9 @@ data class FileMetadata(
 )
 ```
 
-`read` is scoped on purpose: the object holds a pooled HTTP connection, and an
-API that hands that out unscoped leaks connections the first time someone
-forgets. `readBytes` loads everything — for large objects use `read(key) { }`
+`read` is scoped on purpose: the object holds a pooled HTTP connection on S3
+and an open file on disk, and an API that hands that out unscoped leaks them the
+first time someone forgets. `readBytes` loads everything — for large objects use `read(key) { }`
 and copy in chunks.
 
 ## Managing
@@ -468,6 +649,10 @@ A time-limited signed link. See
 [Serving files](#serving-files-presigned-urls-or-streaming) before using it —
 whether it works depends on who fetches the bytes.
 
+**S3 only.** The filesystem backend has no URL to give and throws
+`PresignNotSupportedException`; stream the file through the application
+instead (Step 5).
+
 ## Errors
 
 Every failure is a `FileStorageException`. Subtypes carry the facts as
@@ -479,7 +664,8 @@ properties, so you never parse a message:
 | `FileSizeExceededException` | `actualSize`, `maxSize` | 413 |
 | `UnsupportedFileTypeException` | `contentType`, `allowedTypes` | 415 |
 | `ContentMismatchException` | `declaredContentType`, `detectedContentType` | 415 |
-| `StorageUnavailableException` | — (retryable) | 503 |
+| `StorageUnavailableException` | — (S3 unreachable, disk I/O error, disk full) | 503 |
+| `PresignNotSupportedException` | `provider` | 501 (use streaming) |
 | `UnknownStorageProfileException` | `profile`, `knownProfiles` | 500 (config bug) |
 
 They live in `net.mimochodek.fileforge.exception`. With
@@ -500,17 +686,24 @@ the properties attached as RFC 7807 extension members:
 
 # Configuration reference
 
-Every property. Only `fileforge.s3.bucket` is required.
+Every property. Exactly one is required: `fileforge.s3.bucket` for S3, or
+`fileforge.filesystem.root` with `fileforge.provider: filesystem`.
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `fileforge.provider` | `s3` | Backend to activate. Any other value deactivates the library. |
+| `fileforge.provider` | `s3` | `s3` or `filesystem`. Any other value deactivates the library. |
 | `fileforge.s3.bucket` | — | **Required.** Must already exist. |
 | `fileforge.s3.region` | `us-east-1` | |
 | `fileforge.s3.endpoint` | — | S3-compatible endpoint. Omit for real AWS. |
 | `fileforge.s3.access-key` | — | Omit with `secret-key` to use the AWS credential chain. |
 | `fileforge.s3.secret-key` | — | Must be set together with `access-key`. |
 | `fileforge.s3.path-style-access` | `true` | `false` for real AWS S3. |
+| `fileforge.filesystem.root` | — | **Required** with `provider: filesystem`. Must exist and be writable. |
+| `fileforge.filesystem.create-root` | `false` | Create `root` at startup when missing. |
+| `fileforge.filesystem.fsync` | `true` | Force every write to disk before reporting it stored. |
+| `fileforge.filesystem.directory-permissions` | `rwxr-x---` | For directories it creates. Ignored without POSIX permissions. |
+| `fileforge.filesystem.file-permissions` | `rw-r-----` | For files it creates. Ignored without POSIX permissions. |
+| `fileforge.filesystem.temp-max-age` | `1h` | Unfinished writes older than this are removed at startup. |
 | `fileforge.naming.keep-extension` | `true` | Keep the original extension in the key. |
 | `fileforge.validation.max-file-size` | `50MB` | Enforced against measured content. |
 | `fileforge.validation.allowed-mime-types` | jpeg, png, webp, pdf | Must not be empty. |
@@ -593,6 +786,10 @@ works whether or not the client declares a content type.
 
 # Serving files: presigned URLs or streaming?
 
+**Filesystem backend: always stream** (Step 5). A file on the application's
+disk has no address of its own, so `downloadUrl` throws
+`PresignNotSupportedException`. The rest of this section is about S3.
+
 A presigned URL is a time-limited signed link that lets its holder read an
 object without storage credentials. It contains the storage endpoint —
 `http://nas.local:7070/…` — so it only works for a fetcher that can reach that
@@ -643,7 +840,10 @@ storage, skipping every check this library performs. Upload through `store()`.
 | Startup fails: `fileforge.s3.bucket must be configured` | Set it, or set `fileforge.provider` to something other than `s3` to deactivate. |
 | Startup fails: `access-key and secret-key must be set together` | Set both, or neither (then the AWS credential chain is used). |
 | `NoSuchBucket` at runtime | The library does not create buckets. Create it. |
-| `StorageUnavailableException` | Endpoint unreachable: wrong host/port, storage down, firewall. |
+| `StorageUnavailableException` | S3: endpoint unreachable — wrong host/port, storage down, firewall. Filesystem: I/O error, disk full, or the root not writable; the cause says which. |
+| Startup fails: `fileforge.filesystem.root must be configured` | `provider: filesystem` needs a root. |
+| Startup fails: `fileforge.filesystem.root '…' does not exist` | Volume not mounted, or a typo. Fix the path, or set `create-root: true` if creating it is right. |
+| `PresignNotSupportedException` | `downloadUrl` on the filesystem backend. Stream through the app (Step 5). |
 | Presigned URL times out in the browser | The browser cannot reach the storage host. Stream through the app instead. |
 | `list()` returns only 1000 keys | It returns one page. Loop over `nextPageToken`. |
 | No bean of type `S3Client` | Correct — it is not published. Configure the endpoint and credentials instead. |
@@ -661,13 +861,15 @@ all of that lives above it and is shared:
 
 ```kotlin
 @Bean
-fun storageBackend(): StorageBackend = MyFilesystemBackend(root)
+fun storageBackend(): StorageBackend = MyAzureBlobBackend(container)
 ```
 
 Publish that and the whole pipeline — validation, key generation, the
-`MultipartFile` extension, the error mapping — works unchanged, and no S3
-configuration is required. `src/test/.../testsupport/InMemoryStorageBackend.kt`
-is a complete example in about 90 lines.
+`MultipartFile` extension, the error mapping — works unchanged, and no S3 or
+filesystem configuration is required. `src/test/.../testsupport/InMemoryStorageBackend.kt`
+is a complete example in about 130 lines, and `StorageBackendContractTest`
+is the suite every backend — yours included — should pass: extend it and
+return your backend.
 
 `ObjectKeyGenerator` and `FileValidator` are replaceable the same way. The
 `S3Client` and `S3Presigner` are deliberately **not** beans: a library should
@@ -700,4 +902,6 @@ the two in sync. Each version can be published only once.
 Maintaining the library itself? See
 [DOKUMENTACE-VYVOJARE.md](DOKUMENTACE-VYVOJARE.md) (Czech) — a per-file
 walkthrough, the invariants that must keep holding, and a glossary.
-Upgrading from `1.0.x`? See [MIGRATION-2.0.md](MIGRATION-2.0.md).
+Upgrading from `2.x`? Nothing to change: `3.0.0` adds the filesystem backend
+and changes nothing for S3 consumers. Upgrading from `1.0.x`? See
+[MIGRATION-2.0.md](MIGRATION-2.0.md).
